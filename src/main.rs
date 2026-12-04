@@ -4,6 +4,7 @@
 //! Key.json are used as they are, everything else is cracked. Clips it cannot verify
 //! are left unconverted and simply named in output/failed.json.
 
+mod aes;
 mod crack;
 mod model;
 mod ui;
@@ -32,12 +33,20 @@ Full explanation of the method, and the numbers behind it, in the README.
     crikey.exe video.usm --key N   decrypt with a key you supply, and report
                                    whether the result parses as VP9
     --keys-only                    recover keys, skip the video conversion
+    video.usm --aeskey HEX [--nonce HEX]
+                                   newer AES-128-CTR files: decrypt with the
+                                   16-byte key given (32 hex digits). The nonce
+                                   is read from the file header unless given
+                                   (16 hex digits). Combines with --key if the
+                                   legacy cipher is on as well. Never cracked.
 
   Scope
     Cracking is VP9 only -- Sofdec2 also ships Sofdec.Prime, H.264 and AV1, and
     none of the evidence used here exists in those. They still decrypt and remux
     normally once a key is known, since the cipher never looks at the payload.
     Alpha (@ALP) streams are ignored; audio (@SFA) is written out raw, not muxed.
+    AES-encrypted files (their header carries a nonce) cannot be cracked: the
+    key has to come from --aeskey. They are left out of output/Key.json.
 
     It settles {ACCURACY} of clips. The rest are named in output/failed.json and
     nothing is written for them: a wrong key still decrypts, producing a video
@@ -286,10 +295,32 @@ fn write_failed_json(out: &Path, failed: &[String]) -> std::io::Result<()> {
     )
 }
 
+/// The AES-128-CTR layer of newer files, from the command line only.
+struct AesArgs {
+    cipher: aes::Aes128,
+    /// Overrides the nonce in the file header.
+    nonce: Option<u64>,
+}
+
+/// Strip the AES layer off every video data chunk. Each chunk restarts the counter
+/// from its own frame time, so they decrypt independently.
+fn aes_decrypt_video(data: &[u8], a: &AesArgs, nonce: u64) -> Vec<Vec<u8>> {
+    usm::chunks(data, b"@SFV", 0)
+        .par_iter()
+        .map(|&(time, p)| {
+            let mut b = p.to_vec();
+            aes::decrypt_payload(&a.cipher, &mut b, nonce, time, 0x00);
+            b
+        })
+        .collect()
+}
+
 enum Outcome {
     /// Key settled; the video was written unless `--keys-only`. The tag says how it
-    /// was settled, kept short so every display line is the same width.
-    Done(u64, Kind, &'static str),
+    /// was settled, kept short so every display line is the same width. The flag says
+    /// whether the key belongs in output/Key.json -- not for AES files, whose legacy
+    /// key alone decrypts nothing.
+    Done(u64, Kind, &'static str, bool),
     /// Nothing written -- a wrong key yields a video that plays but is unwatchable.
     Unsure,
 }
@@ -301,13 +332,32 @@ fn process(
     convert: bool,
     known: Option<u64>,
     forced: Option<u64>,
+    aes: Option<&AesArgs>,
 ) -> Result<Outcome, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if data.len() < 4 || &data[..4] != b"CRID" {
         return Err("not a USM file".into());
     }
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let video = usm::stream(&data, b"@SFV");
+    let header_nonce = usm::video_nonce(&data);
+    // With --aeskey the AES layer comes off first; everything after that -- the VP9
+    // check, the legacy cipher, the remux -- runs on its output unchanged.
+    let unwrapped = match aes {
+        Some(a) => {
+            let Some(nonce) = a.nonce.or(header_nonce) else {
+                return Err("no nonce in the file header: pass --nonce".into());
+            };
+            Some(aes_decrypt_video(&data, a, nonce))
+        }
+        None if header_nonce.is_some() && forced.is_none() => {
+            return Err("AES-128-CTR encrypted (header has a nonce): pass --aeskey".into());
+        }
+        None => None,
+    };
+    let video: Vec<&[u8]> = match &unwrapped {
+        Some(v) => v.iter().map(Vec::as_slice).collect(),
+        None => usm::stream(&data, b"@SFV"),
+    };
     if video.is_empty() {
         return Err("no video stream".into());
     }
@@ -317,7 +367,15 @@ fn process(
     // on trust, which is all we can do without evidence of our own.
     let vouches = |k: u64| !codec.crackable || parses(&video, k);
 
-    let (key, kind, tag) = if let Some(k) = forced {
+    let (key, kind, tag) = if aes.is_some() {
+        // Never cracked: the legacy key is whatever was given, usually none.
+        let k = forced.unwrap_or(0);
+        match codec.crackable {
+            false => (k, Kind::Keyed, "AES"),
+            true if vouches(k) => (k, Kind::Keyed, "AES, parses"),
+            true => (k, Kind::Keyed, "AES, BAD"),
+        }
+    } else if let Some(k) = forced {
         // A key the user wants to try: decrypt with it and say whether it holds up.
         match codec.crackable {
             false => (k, Kind::Keyed, "given"),
@@ -353,7 +411,7 @@ fn process(
     };
 
     if !convert {
-        return Ok(Outcome::Done(key, kind, tag));
+        return Ok(Outcome::Done(key, kind, tag, aes.is_none()));
     }
     let decrypted = decrypt_stream(&video, key);
     let out = out_dir.join(format!("{stem}.{}", codec.container));
@@ -374,7 +432,7 @@ fn process(
         let ext = if buf.first().is_some_and(|b| b & 0x7F == 0x48) { "hca" } else { "adx" };
         std::fs::write(out_dir.join(format!("{stem}.{ext}")), &buf).map_err(|e| e.to_string())?;
     }
-    Ok(Outcome::Done(key, kind, tag))
+    Ok(Outcome::Done(key, kind, tag, aes.is_none()))
 }
 
 fn usm_files(dir: &Path) -> Vec<PathBuf> {
@@ -393,6 +451,7 @@ fn usm_files(dir: &Path) -> Vec<PathBuf> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut forced, mut convert) = (None, true);
+    let (mut aes_key, mut nonce): (Option<[u8; 16]>, Option<u64>) = (None, None);
     let mut targets: Vec<PathBuf> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -401,11 +460,24 @@ fn main() {
                 Some(k) => forced = Some(k),
                 None => return eprintln!("--key needs a 64-bit number"),
             },
+            "--aeskey" => match it.next().and_then(|v| aes::parse_hex::<16>(v)) {
+                Some(k) => aes_key = Some(k),
+                None => return eprintln!("--aeskey needs 16 bytes as 32 hex digits"),
+            },
+            "--nonce" => match it.next().and_then(|v| aes::parse_hex::<8>(v)) {
+                Some(n) => nonce = Some(u64::from_be_bytes(n)),
+                None => return eprintln!("--nonce needs 8 bytes as 16 hex digits"),
+            },
             "--keys-only" => convert = false,
             "-h" | "--help" | "/?" => return println!("{}", usage()),
             _ => targets.push(PathBuf::from(a)),
         }
     }
+
+    if nonce.is_some() && aes_key.is_none() {
+        return eprintln!("--nonce only means something with --aeskey");
+    }
+    let aes = aes_key.map(|k| AesArgs { cipher: aes::Aes128::new(&k), nonce });
 
     let exe_dir = std::env::current_exe()
         .ok()
@@ -462,9 +534,10 @@ fn main() {
         .par_iter()
         .map(|p| {
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let r = process(p, &out_dir, &ffmpeg, convert, known.get(&name).copied(), forced);
+            let r = process(p, &out_dir, &ffmpeg, convert, known.get(&name).copied(), forced,
+                            aes.as_ref());
             match &r {
-                Ok(Outcome::Done(key, kind, tag)) => {
+                Ok(Outcome::Done(key, kind, tag, _)) => {
                     ui.line(*kind, &name, &format!("{key:>20}  {tag}"))
                 }
                 Ok(Outcome::Unsure) => ui.line(Kind::Unsure, &name, "no key verified"),
@@ -476,10 +549,15 @@ fn main() {
 
     let mut keys: Vec<(String, u64)> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    let mut errors = 0;
+    let (mut errors, mut keyed) = (0, 0);
     for (name, r) in results {
         match r {
-            Ok(Outcome::Done(k, ..)) => keys.push((name, k)),
+            Ok(Outcome::Done(k, _, _, record)) => {
+                keyed += 1;
+                if record {
+                    keys.push((name, k));
+                }
+            }
             Ok(Outcome::Unsure) => failed.push(name),
             Err(_) => errors += 1,
         }
@@ -490,7 +568,7 @@ fn main() {
     ui.finish();
     println!(
         "\n {} of {} clips keyed in {:.1}s  ->  {}",
-        ui.colour(ui::OK, &keys.len().to_string()),
+        ui.colour(ui::OK, &keyed.to_string()),
         targets.len(),
         started.elapsed().as_secs_f32(),
         ui.colour(ui::SOFT, &out_dir.display().to_string())

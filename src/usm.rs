@@ -4,6 +4,13 @@
 /// Payloads of every data chunk of one stream type, in file order. Walking the chunk
 /// list and selecting from it is one pass: nothing else ever wanted the other chunks.
 pub fn stream<'a>(data: &'a [u8], want: &[u8; 4]) -> Vec<&'a [u8]> {
+    chunks(data, want, 0).into_iter().map(|(_, p)| p).collect()
+}
+
+/// `(frame_time, payload)` of every chunk of one stream type and chunk type (0 is
+/// data, 1 the stream header). The frame time is the u32 at chunk offset 0x10; the
+/// AES scheme builds each chunk's counter from it.
+pub fn chunks<'a>(data: &'a [u8], want: &[u8; 4], kind: u8) -> Vec<(u32, &'a [u8])> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 32 <= data.len() {
@@ -18,13 +25,74 @@ pub fn stream<'a>(data: &'a [u8], want: &[u8; 4]) -> Vec<&'a [u8]> {
         if size < off + pad || pos + 8 + size > data.len() {
             break;
         }
-        if sig == want && data[pos + 15] == 0 {
+        if sig == want && data[pos + 15] == kind {
             let start = pos + 8 + off;
-            out.push(&data[start..start + size - off - pad]);
+            let time = u32::from_be_bytes(data[pos + 16..pos + 20].try_into().unwrap());
+            out.push((time, &data[start..start + size - off - pad]));
         }
         pos += 8 + size;
     }
     out
+}
+
+/// An integer column of the first row of an `@UTF` table, wherever it is stored
+/// (per row or as a constant in the schema). Strings, blobs and floats are skipped.
+pub fn utf_int(table: &[u8], column: &str) -> Option<u64> {
+    let be = |at: usize, n: usize| -> Option<u64> {
+        let b = table.get(at..at + n)?;
+        Some(b.iter().fold(0u64, |v, &x| (v << 8) | x as u64))
+    };
+    if table.get(..4)? != b"@UTF" {
+        return None;
+    }
+    let base = 8;
+    let rows = base + be(base + 2, 2)? as usize;
+    let strings = base + be(base + 4, 4)? as usize;
+    let ncols = be(base + 16, 2)? as usize;
+    let (mut schema, mut row) = (base + 24, rows);
+    for _ in 0..ncols {
+        let flag = *table.get(schema)?;
+        let name_at = strings + be(schema + 1, 4)? as usize;
+        schema += 5;
+        let name = table.get(name_at..)?.split(|&b| b == 0).next()?;
+        // Sizes by type: ints are 1/2/4/8, float 4, double 8, string an offset, blob
+        // offset + length.
+        let (size, int) = match flag & 0x0F {
+            0 | 1 => (1, true),
+            2 | 3 => (2, true),
+            4 | 5 => (4, true),
+            6 | 7 => (8, true),
+            8 | 0xA => (4, false),
+            9 | 0xB => (8, false),
+            _ => return None,
+        };
+        let at = match flag & 0xF0 {
+            0x10 => None, // zero, nothing stored
+            0x30 | 0x70 => {
+                schema += size;
+                Some(schema - size)
+            }
+            0x50 => {
+                row += size;
+                Some(row - size)
+            }
+            _ => return None,
+        };
+        if name == column.as_bytes() {
+            return match (int, at) {
+                (true, Some(at)) => be(at, size),
+                (true, None) => Some(0),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// The per-file AES nonce, from the video stream header. Files from before the AES
+/// scheme have no such column, which is what tells the two formats apart.
+pub fn video_nonce(data: &[u8]) -> Option<u64> {
+    chunks(data, b"@SFV", 1).iter().find_map(|(_, p)| utf_int(p, "nonce"))
 }
 
 /// The 0x20-byte key table. Note only bytes 0..=6 of the key are ever read,

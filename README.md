@@ -45,6 +45,8 @@ crikey.exe                      every .usm in the USM folder next to the exe
 crikey.exe video.usm [more...]  just those files
 crikey.exe video.usm --key N    use a key you already have, and say whether it holds up
 crikey.exe --keys-only          recover keys, skip the video conversion
+crikey.exe video.usm --aeskey HEX [--nonce HEX]
+                                newer AES-128-CTR files, see below
 ```
 
 Run it with no `USM` folder and it prints its own manual instead.
@@ -58,6 +60,26 @@ Results land in `output/`: the video, plus `Key.json` with plain `{ "file", "key
 pairs. Clips it could not settle are listed in `output/failed.json` and **nothing is
 written for them**. A wrong key still "decrypts" — it produces a video that plays and
 looks like static — so a visible gap beats a file you would have to notice was broken.
+
+### AES-128-CTR files
+
+Newer player builds can add an AES-128-CTR layer on top of the video chunks. Those
+files carry a `nonce` column in the video header's `@UTF` table, and the 16-byte key
+is handed to the player by the game at runtime, so **there is nothing to crack**:
+crikey only decrypts them with a key you supply.
+
+```
+crikey.exe video.usm --aeskey c6038791f6f937b10e17264bd0ef0c4b
+crikey.exe video.usm --aeskey <32 hex digits> --nonce <16 hex digits>
+```
+
+The nonce is read from the file unless `--nonce` overrides it. Each chunk's counter
+starts at `nonce (u64 BE) ‖ frame_time (u32 BE) ‖ 00 ‖ 00 00 00` and counts up as a
+big-endian 128-bit integer; the first 0x40 payload bytes are plain, as in the old
+scheme. If the legacy cipher is on as well, add `--key` and it is removed after the
+AES layer. The result goes through the same VP9 check, reported as `AES, parses` or
+`AES, BAD`. Without `--aeskey`, such files are reported and skipped, never cracked,
+and they are kept out of `output/Key.json`.
 
 ---
 
