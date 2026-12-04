@@ -53,10 +53,11 @@ fn color_config(b: &mut Bits, profile: u32) -> Option<()> {
     Some(())
 }
 
-fn frame_size(b: &mut Bits) -> Option<(u32, u32)> {
+/// Frame width; the height is read past but never needed.
+fn frame_size(b: &mut Bits) -> Option<u32> {
     let w = b.f(16)? + 1;
-    let h = b.f(16)? + 1;
-    Some((w, h))
+    b.f(16)?;
+    Some(w)
 }
 
 fn render_size(b: &mut Bits) -> Option<()> {
@@ -67,11 +68,11 @@ fn render_size(b: &mut Bits) -> Option<()> {
 }
 
 /// Returned instead of an offset by frames that legitimately carry no tile data.
-pub const NO_TILES: usize = usize::MAX;
+const NO_TILES: usize = usize::MAX;
 
 /// Byte offset of the tile data within `frame`, or `None` if the header is not
 /// a well-formed VP9 uncompressed header.
-pub fn tile_offset(frame: &[u8], seq_width: u32) -> Option<(usize, usize)> {
+fn tile_offset(frame: &[u8], seq_width: u32) -> Option<(usize, usize)> {
     let mut b = Bits { data: frame, pos: 0 };
     if b.f(2)? != 2 {
         return None; // frame marker
@@ -95,11 +96,11 @@ pub fn tile_offset(frame: &[u8], seq_width: u32) -> Option<(usize, usize)> {
         }
     };
 
-    let (width, height);
+    let width;
     if key_frame {
         sync(&mut b)?;
         color_config(&mut b, profile)?;
-        (width, height) = frame_size(&mut b)?;
+        width = frame_size(&mut b)?;
         render_size(&mut b)?;
     } else {
         let intra_only = if show_frame { 0 } else { b.f(1)? };
@@ -112,7 +113,7 @@ pub fn tile_offset(frame: &[u8], seq_width: u32) -> Option<(usize, usize)> {
                 color_config(&mut b, profile)?;
             }
             b.f(8)?; // refresh_frame_flags
-            (width, height) = frame_size(&mut b)?;
+            width = frame_size(&mut b)?;
             render_size(&mut b)?;
         } else {
             b.f(8)?; // refresh_frame_flags
@@ -135,7 +136,7 @@ pub fn tile_offset(frame: &[u8], seq_width: u32) -> Option<(usize, usize)> {
                 }
                 return finish(&mut b, error_res, seq_width, frame.len());
             }
-            (width, height) = frame_size(&mut b)?;
+            width = frame_size(&mut b)?;
             render_size(&mut b)?;
             b.f(1)?; // allow_high_precision_mv
             if b.f(1)? == 0 {
@@ -143,7 +144,6 @@ pub fn tile_offset(frame: &[u8], seq_width: u32) -> Option<(usize, usize)> {
             }
         }
     }
-    let _ = height;
     finish(&mut b, error_res, width, frame.len())
 }
 
@@ -265,7 +265,7 @@ pub fn stream_width(first_payload: &[u8]) -> Option<u32> {
         return None;
     }
     color_config(&mut b, profile)?;
-    Some(frame_size(&mut b)?.0)
+    frame_size(&mut b)
 }
 
 /// Check every sub-frame of a superframe, or the frame itself when there is no index.
@@ -361,8 +361,8 @@ mod tests {
     #[test]
     fn separates_right_key_from_near_miss() {
         for (path, key) in [
-            ("../USM/RAB_CharacterLevel_Training.usm", 1984481390028583463u64),
-            ("../USM/RAB_CharacterLevel_GetReward.usm", 7594837766035039342),
+            ("USM/RAB_CharacterLevel_Training.usm", 1984481390028583463u64),
+            ("USM/RAB_CharacterLevel_GetReward.usm", 7594837766035039342),
         ] {
             let Some((ok, total)) = pass_rate(path, key) else { continue };
             assert!(ok == total, "{path}: only {ok}/{total} frames parsed with the real key");

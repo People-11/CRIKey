@@ -1,9 +1,15 @@
 //! USM container parsing and the CRI cipher, ported 1:1 from WannaCRI
 //! (`wannacri/usm/tools.py`): same key schedule, same video/audio packet crypto.
 
-/// Payloads of every data chunk of one stream type, in file order. Walking the chunk
-/// list and selecting from it is one pass: nothing else ever wanted the other chunks.
+/// Payloads of every data chunk of one stream type, in file order.
 pub fn stream<'a>(data: &'a [u8], want: &[u8; 4]) -> Vec<&'a [u8]> {
+    chunks(data, want, 0).into_iter().map(|(_, p)| p).collect()
+}
+
+/// `(frame_time, payload)` of every chunk of one stream type and chunk type (0 is
+/// data, 1 the stream header). The frame time is the u32 at chunk offset 0x10; the
+/// AES scheme builds each chunk's counter from it.
+pub fn chunks<'a>(data: &'a [u8], want: &[u8; 4], kind: u8) -> Vec<(u32, &'a [u8])> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 32 <= data.len() {
@@ -18,13 +24,74 @@ pub fn stream<'a>(data: &'a [u8], want: &[u8; 4]) -> Vec<&'a [u8]> {
         if size < off + pad || pos + 8 + size > data.len() {
             break;
         }
-        if sig == want && data[pos + 15] == 0 {
+        if sig == want && data[pos + 15] == kind {
             let start = pos + 8 + off;
-            out.push(&data[start..start + size - off - pad]);
+            let time = u32::from_be_bytes(data[pos + 16..pos + 20].try_into().unwrap());
+            out.push((time, &data[start..start + size - off - pad]));
         }
         pos += 8 + size;
     }
     out
+}
+
+/// An integer column of the first row of an `@UTF` table, wherever it is stored
+/// (per row or as a constant in the schema). Strings, blobs and floats are skipped.
+pub fn utf_int(table: &[u8], column: &str) -> Option<u64> {
+    let be = |at: usize, n: usize| -> Option<u64> {
+        let b = table.get(at..at + n)?;
+        Some(b.iter().fold(0u64, |v, &x| (v << 8) | x as u64))
+    };
+    if table.get(..4)? != b"@UTF" {
+        return None;
+    }
+    let base = 8;
+    let rows = base + be(base + 2, 2)? as usize;
+    let strings = base + be(base + 4, 4)? as usize;
+    let ncols = be(base + 16, 2)? as usize;
+    let (mut schema, mut row) = (base + 24, rows);
+    for _ in 0..ncols {
+        let flag = *table.get(schema)?;
+        let name_at = strings + be(schema + 1, 4)? as usize;
+        schema += 5;
+        let name = table.get(name_at..)?.split(|&b| b == 0).next()?;
+        // Sizes by type: ints are 1/2/4/8, float 4, double 8, string an offset, blob
+        // offset + length.
+        let (size, int) = match flag & 0x0F {
+            0 | 1 => (1, true),
+            2 | 3 => (2, true),
+            4 | 5 => (4, true),
+            6 | 7 => (8, true),
+            8 | 0xA => (4, false),
+            9 | 0xB => (8, false),
+            _ => return None,
+        };
+        let at = match flag & 0xF0 {
+            0x10 => None, // zero, nothing stored
+            0x30 | 0x70 => {
+                schema += size;
+                Some(schema - size)
+            }
+            0x50 => {
+                row += size;
+                Some(row - size)
+            }
+            _ => return None,
+        };
+        if name == column.as_bytes() {
+            return match (int, at) {
+                (true, Some(at)) => be(at, size),
+                (true, None) => Some(0),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// The per-file AES nonce, from the video stream header. Files from before the AES
+/// scheme have no such column, which is what tells the two formats apart.
+pub fn video_nonce(data: &[u8]) -> Option<u64> {
+    chunks(data, b"@SFV", 1).iter().find_map(|(_, p)| utf_int(p, "nonce"))
 }
 
 /// The 0x20-byte key table. Note only bytes 0..=6 of the key are ever read,
@@ -87,17 +154,10 @@ pub fn audio_key(k: &[u8; 0x20]) -> [u8; 0x20] {
 
 /// In-place video packet decryption. Packets under 0x240 bytes are stored plain.
 pub fn decrypt_video(data: &mut [u8], vk: &[u8; 0x40]) {
-    decrypt_video_prefix(data, vk, usize::MAX)
-}
-
-/// Decrypt only the first `limit` bytes past the plaintext header -- enough to read a
-/// frame's own header without touching the rest. `limit` must be at least 0x200,
-/// because the second pass folds bytes 0x140..0x240 back into the register.
-pub fn decrypt_video_prefix(data: &mut [u8], vk: &[u8; 0x40], limit: usize) {
     if data.len() < 0x240 {
         return;
     }
-    let n = (data.len() - 0x40).min(limit.max(0x200));
+    let n = data.len() - 0x40;
     let (mask1, mask2): (&[u8; 0x20], &[u8; 0x20]) =
         (vk[..0x20].try_into().unwrap(), vk[0x20..].try_into().unwrap());
     // The register rolls inside its own lane, so a whole 0x20-byte stripe is 32
@@ -107,7 +167,6 @@ pub fn decrypt_video_prefix(data: &mut [u8], vk: &[u8; 0x40], limit: usize) {
     let mut r = *mask2;
     let mut stripes = tail[..n - 0x100].chunks_exact_mut(0x20);
     for stripe in &mut stripes {
-        // Fixed-size view so the body compiles to whole-register xors.
         let s: &mut [u8; 0x20] = stripe.try_into().unwrap();
         for k in 0..0x20 {
             let plain = s[k] ^ r[k];
@@ -133,10 +192,8 @@ pub fn decrypt_video_prefix(data: &mut [u8], vk: &[u8; 0x40], limit: usize) {
 
 /// In-place audio packet decryption (plain XOR past the first 0x140 bytes).
 pub fn decrypt_audio(data: &mut [u8], ak: &[u8; 0x20]) {
-    if data.len() > 0x140 {
-        for i in 0x140..data.len() {
-            data[i] ^= ak[i % 0x20];
-        }
+    for (i, b) in data.iter_mut().enumerate().skip(0x140) {
+        *b ^= ak[i % 0x20];
     }
 }
 
@@ -165,7 +222,7 @@ mod bench {
 
     /// Sample clip, if whoever is running the tests happens to have one.
     fn packets() -> Option<(Vec<Vec<u8>>, [u8; 0x40])> {
-        let data = std::fs::read("../USM/RAB_CharacterLevel_Training.usm").ok()?;
+        let data = std::fs::read("USM/RAB_CharacterLevel_Training.usm").ok()?;
         let pkts = stream(&data, b"@SFV").iter().map(|p| p.to_vec()).collect();
         Some((pkts, video_key(&key_table(1984481390028583463))))
     }
@@ -198,10 +255,8 @@ mod bench {
                 for b in &mut bufs {
                     f(b, &vk);
                 }
-                let mbs = bytes as f64 / t.elapsed().as_secs_f64() / 1e6;
                 best = best.min(t.elapsed().as_secs_f64());
                 std::hint::black_box(&bufs);
-                let _ = mbs;
             }
             println!("{name}: {:.0} MB/s", bytes as f64 / best / 1e6);
         }

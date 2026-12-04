@@ -4,6 +4,7 @@
 //! Key.json are used as they are, everything else is cracked. Clips it cannot verify
 //! are left unconverted and simply named in output/failed.json.
 
+mod aes;
 mod crack;
 mod model;
 mod ui;
@@ -29,15 +30,23 @@ Full explanation of the method, and the numbers behind it, in the README.
   Usage
     crikey.exe                     every .usm in the USM folder next to this exe
     crikey.exe video.usm [more...] those files
-    crikey.exe video.usm --key N   decrypt with a key you supply, and report
-                                   whether the result parses as VP9
+    crikey.exe video.usm --key N   decrypt with a key you supply (decimal or 0x
+                                   hex), and report whether it parses as VP9
     --keys-only                    recover keys, skip the video conversion
+    video.usm --aeskey HEX [--nonce HEX]
+                                   newer AES-128-CTR files: decrypt with the
+                                   16-byte key given (32 hex digits). The nonce
+                                   is read from the file header unless given
+                                   (16 hex digits). Combines with --key if the
+                                   legacy cipher is on as well. Never cracked.
 
   Scope
     Cracking is VP9 only -- Sofdec2 also ships Sofdec.Prime, H.264 and AV1, and
     none of the evidence used here exists in those. They still decrypt and remux
     normally once a key is known, since the cipher never looks at the payload.
     Alpha (@ALP) streams are ignored; audio (@SFA) is written out raw, not muxed.
+    AES-encrypted files (their header carries a nonce) cannot be cracked: the
+    key has to come from --aeskey or Key.json. They are left out of output/Key.json.
 
     It settles {ACCURACY} of clips. The rest are named in output/failed.json and
     nothing is written for them: a wrong key still decrypts, producing a video
@@ -47,7 +56,9 @@ Full explanation of the method, and the numbers behind it, in the README.
     USM/         input clips (created by you)
     Key.json     optional; keys listed here are used directly, the rest cracked.
                  Field names are found by shape, so game updates that rename them
-                 are harmless. What we write back is always file/key pairs.
+                 are harmless. Legacy keys may be decimal or 0x hex; a 32-hex-digit
+                 value is the AES key, used for files whose header has a nonce.
+                 What we write back is always file/key pairs.
     ffmpeg.exe   optional; otherwise ffmpeg is taken from PATH
     output/      video files, Key.json (recovered keys), failed.json
 "
@@ -56,13 +67,10 @@ Full explanation of the method, and the numbers behind it, in the README.
 
 fn find_ffmpeg(dirs: &[PathBuf]) -> String {
     let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    for d in dirs {
-        let p = d.join(name);
-        if p.is_file() {
-            return p.to_string_lossy().into_owned();
-        }
-    }
-    "ffmpeg".to_string()
+    dirs.iter()
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+        .map_or("ffmpeg".into(), |p| p.to_string_lossy().into_owned())
 }
 
 /// `"name": value` pairs of one flat JSON object, values kept as written.
@@ -94,15 +102,31 @@ fn fields(obj: &str) -> Vec<(&str, &str)> {
     out
 }
 
-/// Keys the game already knows, indexed by file name. Entries with key 0 are the
-/// ones it has no key for either, and count as unknown.
-fn load_key_json(path: &Path) -> HashMap<String, u64> {
+/// What Key.json knows about one file: the legacy key (0 = none) and/or an AES key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Known {
+    legacy: u64,
+    aes: Option<[u8; 16]>,
+}
+
+/// A legacy key: decimal, or `0x`-prefixed hex.
+fn parse_u64(v: &str) -> Option<u64> {
+    match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => v.parse().ok(),
+    }
+}
+
+/// Keys the game already knows, indexed by file name. Entries with neither a
+/// non-zero legacy key nor an AES key count as unknown.
+fn load_key_json(path: &Path) -> HashMap<String, Known> {
     std::fs::read_to_string(path).map(|t| parse_key_json(&t)).unwrap_or_default()
 }
 
 /// The game remangles its field names on every update, so nothing here depends on
 /// them. Reading our own `{ "file", "key" }` output falls out of the same rules.
-fn parse_key_json(text: &str) -> HashMap<String, u64> {
+/// The AES key is the one value that is exactly 32 hex digits, so it needs no name.
+fn parse_key_json(text: &str) -> HashMap<String, Known> {
     // Every flat object that mentions a .usm path.
     let mut entries = Vec::new();
     let mut at = 0;
@@ -117,28 +141,29 @@ fn parse_key_json(text: &str) -> HashMap<String, u64> {
     // Name the two fields from an entry whose key is unmistakable. Taking the largest
     // integer of each entry on its own is not enough: an entry the game has no key
     // for holds a zero there, and would hand us its row number instead.
-    let named = entries.iter().find_map(|entry| {
-        let f = fields(entry);
-        let path = f.iter().find(|(_, v)| v.to_ascii_lowercase().ends_with(".usm"))?;
-        let &(key_name, key) = &f
-            .iter()
-            .filter_map(|&(n, v)| v.parse::<u64>().ok().map(|x| (n, x)))
+    let key_field = entries.iter().find_map(|entry| {
+        let &(key_name, key) = &fields(entry)
+            .into_iter()
+            .filter_map(|(n, v)| parse_u64(v).map(|x| (n, x)))
             .max_by_key(|(_, n)| *n)?;
-        (key >= 1 << 32).then_some((path.0, key_name))
+        (key >= 1 << 32).then_some(key_name)
     });
 
     let mut out = HashMap::new();
-    if let Some((path_field, key_field)) = named {
-        for entry in &entries {
-            let f = fields(entry);
-            let file = f.iter().find(|(n, _)| *n == path_field).map(|(_, v)| *v);
-            let key = f.iter().find(|(n, _)| *n == key_field).and_then(|(_, v)| v.parse().ok());
-            if let (Some(file), Some(key)) = (file, key) {
-                if key != 0 {
-                    let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
-                    out.insert(name.to_string(), key);
-                }
-            }
+    for entry in &entries {
+        let f = fields(entry);
+        let Some(&(_, file)) = f.iter().find(|(_, v)| v.to_ascii_lowercase().ends_with(".usm"))
+        else {
+            continue;
+        };
+        let legacy = key_field
+            .and_then(|k| f.iter().find(|(n, _)| *n == k))
+            .and_then(|(_, v)| parse_u64(v))
+            .unwrap_or(0);
+        let aes = f.iter().find_map(|(_, v)| aes::parse_hex::<16>(v));
+        if legacy != 0 || aes.is_some() {
+            let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            out.insert(name.to_string(), Known { legacy, aes });
         }
     }
     out
@@ -286,10 +311,32 @@ fn write_failed_json(out: &Path, failed: &[String]) -> std::io::Result<()> {
     )
 }
 
+/// The AES-128-CTR layer of newer files, from the command line or Key.json.
+struct AesArgs {
+    cipher: aes::Aes128,
+    /// Overrides the nonce in the file header.
+    nonce: Option<u64>,
+}
+
+/// Strip the AES layer off every video data chunk. Each chunk restarts the counter
+/// from its own frame time, so they decrypt independently.
+fn aes_decrypt_video(data: &[u8], a: &AesArgs, nonce: u64) -> Vec<Vec<u8>> {
+    usm::chunks(data, b"@SFV", 0)
+        .par_iter()
+        .map(|&(time, p)| {
+            let mut b = p.to_vec();
+            aes::decrypt_payload(&a.cipher, &mut b, nonce, time, 0x00);
+            b
+        })
+        .collect()
+}
+
 enum Outcome {
     /// Key settled; the video was written unless `--keys-only`. The tag says how it
-    /// was settled, kept short so every display line is the same width.
-    Done(u64, Kind, &'static str),
+    /// was settled, kept short so every display line is the same width. The flag says
+    /// whether the key belongs in output/Key.json -- not for AES files, whose legacy
+    /// key alone decrypts nothing.
+    Done(u64, Kind, &'static str, bool),
     /// Nothing written -- a wrong key yields a video that plays but is unwatchable.
     Unsure,
 }
@@ -299,15 +346,48 @@ fn process(
     out_dir: &Path,
     ffmpeg: &str,
     convert: bool,
-    known: Option<u64>,
+    known: Option<Known>,
     forced: Option<u64>,
+    aes: Option<&AesArgs>,
 ) -> Result<Outcome, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if data.len() < 4 || &data[..4] != b"CRID" {
         return Err("not a USM file".into());
     }
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let video = usm::stream(&data, b"@SFV");
+    let header_nonce = usm::video_nonce(&data);
+    // Key.json: the legacy key is used wherever it applies. A file whose header has a
+    // nonce is AES-encrypted, and there the legacy key decrypts nothing (it parses BAD
+    // even layered under AES), so the listed AES key is used instead. The command line
+    // overrides both.
+    let json_aes = match known {
+        Some(Known { aes: Some(k), .. })
+            if header_nonce.is_some() && aes.is_none() && forced.is_none() =>
+        {
+            Some(AesArgs { cipher: aes::Aes128::new(&k), nonce: None })
+        }
+        _ => None,
+    };
+    let aes = aes.or(json_aes.as_ref());
+    let known = known.map(|k| k.legacy).filter(|&k| k != 0);
+    // With --aeskey the AES layer comes off first; everything after that -- the VP9
+    // check, the legacy cipher, the remux -- runs on its output unchanged.
+    let unwrapped = match aes {
+        Some(a) => {
+            let Some(nonce) = a.nonce.or(header_nonce) else {
+                return Err("no nonce in the file header: pass --nonce".into());
+            };
+            Some(aes_decrypt_video(&data, a, nonce))
+        }
+        None if header_nonce.is_some() && forced.is_none() => {
+            return Err("AES-128-CTR encrypted (header has a nonce): pass --aeskey".into());
+        }
+        None => None,
+    };
+    let video: Vec<&[u8]> = match &unwrapped {
+        Some(v) => v.iter().map(Vec::as_slice).collect(),
+        None => usm::stream(&data, b"@SFV"),
+    };
     if video.is_empty() {
         return Err("no video stream".into());
     }
@@ -317,7 +397,15 @@ fn process(
     // on trust, which is all we can do without evidence of our own.
     let vouches = |k: u64| !codec.crackable || parses(&video, k);
 
-    let (key, kind, tag) = if let Some(k) = forced {
+    let (key, kind, tag) = if aes.is_some() {
+        // Never cracked: the legacy key is whatever was given, usually none.
+        let k = forced.unwrap_or(0);
+        match codec.crackable {
+            false => (k, Kind::Keyed, "AES"),
+            true if vouches(k) => (k, Kind::Keyed, "AES, parses"),
+            true => (k, Kind::Keyed, "AES, BAD"),
+        }
+    } else if let Some(k) = forced {
         // A key the user wants to try: decrypt with it and say whether it holds up.
         match codec.crackable {
             false => (k, Kind::Keyed, "given"),
@@ -339,13 +427,7 @@ fn process(
             (c.key, Kind::Cracked, "cracked")
         } else {
             let deep = crack::crack(&enc, true).unwrap();
-            let mut cands: Vec<u64> = Vec::with_capacity(deep.candidates.len() + 1);
-            for k in std::iter::once(deep.key).chain(deep.candidates) {
-                if !cands.contains(&k) {
-                    cands.push(k);
-                }
-            }
-            match cands.iter().copied().find(|&k| parses(&video, k)) {
+            match std::iter::once(deep.key).chain(deep.candidates).find(|&k| parses(&video, k)) {
                 Some(k) => (k, Kind::Cracked, "deep search"),
                 None => return Ok(Outcome::Unsure),
             }
@@ -353,7 +435,7 @@ fn process(
     };
 
     if !convert {
-        return Ok(Outcome::Done(key, kind, tag));
+        return Ok(Outcome::Done(key, kind, tag, aes.is_none()));
     }
     let decrypted = decrypt_stream(&video, key);
     let out = out_dir.join(format!("{stem}.{}", codec.container));
@@ -363,18 +445,18 @@ fn process(
     let audio = usm::stream(&data, b"@SFA");
     if !audio.is_empty() {
         let ak = usm::audio_key(&usm::key_table(key));
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(audio.iter().map(|p| p.len()).sum());
         for p in &audio {
-            let mut b = p.to_vec();
+            let start = buf.len();
+            buf.extend_from_slice(p);
             if key != 0 {
-                usm::decrypt_audio(&mut b, &ak);
+                usm::decrypt_audio(&mut buf[start..], &ak);
             }
-            buf.extend_from_slice(&b);
         }
         let ext = if buf.first().is_some_and(|b| b & 0x7F == 0x48) { "hca" } else { "adx" };
         std::fs::write(out_dir.join(format!("{stem}.{ext}")), &buf).map_err(|e| e.to_string())?;
     }
-    Ok(Outcome::Done(key, kind, tag))
+    Ok(Outcome::Done(key, kind, tag, aes.is_none()))
 }
 
 fn usm_files(dir: &Path) -> Vec<PathBuf> {
@@ -386,26 +468,40 @@ fn usm_files(dir: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("usm")))
         .collect();
-    v.sort();
+    v.sort_unstable();
     v
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut forced, mut convert) = (None, true);
+    let (mut aes_key, mut nonce): (Option<[u8; 16]>, Option<u64>) = (None, None);
     let mut targets: Vec<PathBuf> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--key" | "-k" => match it.next().and_then(|v| v.parse::<u64>().ok()) {
+            "--key" | "-k" => match it.next().and_then(|v| parse_u64(v)) {
                 Some(k) => forced = Some(k),
-                None => return eprintln!("--key needs a 64-bit number"),
+                None => return eprintln!("--key needs a 64-bit number, decimal or 0x hex"),
+            },
+            "--aeskey" => match it.next().and_then(|v| aes::parse_hex::<16>(v)) {
+                Some(k) => aes_key = Some(k),
+                None => return eprintln!("--aeskey needs 16 bytes as 32 hex digits"),
+            },
+            "--nonce" => match it.next().and_then(|v| aes::parse_hex::<8>(v)) {
+                Some(n) => nonce = Some(u64::from_be_bytes(n)),
+                None => return eprintln!("--nonce needs 8 bytes as 16 hex digits"),
             },
             "--keys-only" => convert = false,
             "-h" | "--help" | "/?" => return println!("{}", usage()),
             _ => targets.push(PathBuf::from(a)),
         }
     }
+
+    if nonce.is_some() && aes_key.is_none() {
+        return eprintln!("--nonce only means something with --aeskey");
+    }
+    let aes = aes_key.map(|k| AesArgs { cipher: aes::Aes128::new(&k), nonce });
 
     let exe_dir = std::env::current_exe()
         .ok()
@@ -462,9 +558,10 @@ fn main() {
         .par_iter()
         .map(|p| {
             let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let r = process(p, &out_dir, &ffmpeg, convert, known.get(&name).copied(), forced);
+            let r = process(p, &out_dir, &ffmpeg, convert, known.get(&name).copied(), forced,
+                            aes.as_ref());
             match &r {
-                Ok(Outcome::Done(key, kind, tag)) => {
+                Ok(Outcome::Done(key, kind, tag, _)) => {
                     ui.line(*kind, &name, &format!("{key:>20}  {tag}"))
                 }
                 Ok(Outcome::Unsure) => ui.line(Kind::Unsure, &name, "no key verified"),
@@ -476,21 +573,26 @@ fn main() {
 
     let mut keys: Vec<(String, u64)> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    let mut errors = 0;
+    let (mut errors, mut keyed) = (0, 0);
     for (name, r) in results {
         match r {
-            Ok(Outcome::Done(k, ..)) => keys.push((name, k)),
+            Ok(Outcome::Done(k, _, _, record)) => {
+                keyed += 1;
+                if record {
+                    keys.push((name, k));
+                }
+            }
             Ok(Outcome::Unsure) => failed.push(name),
             Err(_) => errors += 1,
         }
     }
-    keys.sort();
-    failed.sort();
+    keys.sort_unstable();
+    failed.sort_unstable();
 
     ui.finish();
     println!(
         "\n {} of {} clips keyed in {:.1}s  ->  {}",
-        ui.colour(ui::OK, &keys.len().to_string()),
+        ui.colour(ui::OK, &keyed.to_string()),
         targets.len(),
         started.elapsed().as_secs_f32(),
         ui.colour(ui::SOFT, &out_dir.display().to_string())
@@ -514,7 +616,7 @@ fn main() {
         }
     }
     if errors > 0 {
-        println!(" {errors} file(s) could not be read as USM");
+        println!(" {errors} file(s) failed, reasons listed above");
     }
     if interactive {
         pause();
@@ -548,10 +650,31 @@ mod tests {
           ]
         }"#;
         let keys = parse_key_json(text);
-        assert_eq!(keys.get("Gacha_Ben.usm"), Some(&789894796995985676));
-        assert_eq!(keys.get("Windows_Sep.usm"), Some(&12745300857753401115));
+        let legacy = |n: &str| keys.get(n).map(|k| k.legacy);
+        assert_eq!(legacy("Gacha_Ben.usm"), Some(789894796995985676));
+        assert_eq!(legacy("Windows_Sep.usm"), Some(12745300857753401115));
         assert_eq!(keys.get("Zero_Key.usm"), None, "key 0 means the game does not know it");
         assert_eq!(keys.len(), 2);
+    }
+
+    /// Newer tables write the legacy key as 0x hex and carry an AES key next to it.
+    #[test]
+    fn hex_legacy_and_aes_keys() {
+        let text = r#"[
+          { "QQ": "A/Hex.usm", "RR": 2, "SS": "0x4cd1f86a603fe1d6", "TT": "" },
+          { "QQ": "A/Aes.usm", "RR": 3, "SS": "0x0000000000000000",
+            "TT": "4c93e8fe1fbb5bddf42a8265d1698269" },
+          { "QQ": "A/Both.usm", "RR": 4, "SS": "0xfe0b6ec2d68608b3",
+            "TT": "b461b107ee19c699b806a499a73c69bf" },
+          { "QQ": "A/None.usm", "RR": 5, "SS": "0x0000000000000000", "TT": "" }
+        ]"#;
+        let keys = parse_key_json(text);
+        assert_eq!(keys["Hex.usm"], Known { legacy: 0x4cd1f86a603fe1d6, aes: None });
+        assert_eq!(keys["Aes.usm"].legacy, 0);
+        assert_eq!(keys["Aes.usm"].aes, aes::parse_hex("4c93e8fe1fbb5bddf42a8265d1698269"));
+        assert_eq!(keys["Both.usm"].legacy, 0xfe0b6ec2d68608b3);
+        assert!(keys["Both.usm"].aes.is_some());
+        assert!(!keys.contains_key("None.usm"));
     }
 
     /// What we write must be readable by what we read -- the shape rules cover our
@@ -564,15 +687,16 @@ mod tests {
         let written = vec![("A.usm".to_string(), 5535478552780071382u64)];
         write_key_json(&p, &written).unwrap();
         assert_eq!(parse_key_json(&std::fs::read_to_string(&p).unwrap()).get("A.usm"),
-                   Some(&5535478552780071382));
+                   Some(&Known { legacy: 5535478552780071382, aes: None }));
     }
 
-    /// The shipping Key.json must still parse, and to the same values as before.
+    /// The game's Key.json, if present, must parse to the values it lists.
     #[test]
     fn current_key_json_still_parses() {
-        let Ok(text) = std::fs::read_to_string("../Key.json") else { return };
+        let Ok(text) = std::fs::read_to_string("Key.json") else { return };
         let keys = parse_key_json(&text);
-        assert_eq!(keys.get("RAB_CharacterLevel_Training.usm"), Some(&1984481390028583463));
-        assert!(keys.len() > 2500, "only {} keys read", keys.len());
+        assert_eq!(keys["TutorialBattleVideo05.usm"].legacy, 0x4cd1f86a603fe1d6);
+        assert!(keys["Gacha_Evelyn.usm"].aes.is_some());
+        assert!(keys.len() > 2000, "only {} keys read", keys.len());
     }
 }

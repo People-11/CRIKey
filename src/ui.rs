@@ -176,9 +176,9 @@ impl State {
         f += &format!(
             "\x1b[K {}   {}   {}   {}\n",
             tally(Kind::Cracked, "cracked"),
-            tally(Kind::Keyed, "from Key.json"),
+            tally(Kind::Keyed, "keyed"),
             tally(Kind::Unsure, "unverified"),
-            tally(Kind::Fail, "unreadable"),
+            tally(Kind::Fail, "failed"),
         );
         f += &format!("\x1b[K {}\n", rule('─'));
 

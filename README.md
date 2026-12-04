@@ -12,7 +12,7 @@ they were enough to identify a key on their own. Reading through
 [WannaCRI](https://github.com/donmai-me/WannaCRI) turned that hunch into something
 concrete: given how USM encrypts video, brute-forcing the key is not only possible, it
 is cheap. So I built a prototype — and sat on it. If a tool like this drew attention the
-vendor might simply change the scheme, and a lot of people depend on the current one
+vendor might simply [change the scheme](#aes-128-ctr-files), and a lot of people depend on the current one
 continuing to work.
 
 Then I found [UsmDiviner](https://github.com/Senkin219/UsmDiviner), which got to
@@ -30,7 +30,7 @@ Drop your clips into a `USM` folder next to the exe and double-click it.
  ──────────────────────────────────────────────────────────
  ████████████████████████████──────────────  1234/1907
  38 files/s · elapsed 00:32 · eta 00:18 · 20 threads
- 1180 cracked   0 from Key.json   42 unverified   2 unreadable
+ 1180 cracked   0 keyed   42 unverified   2 failed
  ──────────────────────────────────────────────────────────
   ✓ AbyssCommenVideo.usm ············    23782827783468063  cracked
   ✓ Abyss_Intro.usm ·················    53073351375900521  cracked
@@ -43,8 +43,11 @@ From a terminal, if you prefer:
 ```
 crikey.exe                      every .usm in the USM folder next to the exe
 crikey.exe video.usm [more...]  just those files
-crikey.exe video.usm --key N    use a key you already have, and say whether it holds up
+crikey.exe video.usm --key N    use a key you already have (decimal or 0x hex),
+                                and say whether it holds up
 crikey.exe --keys-only          recover keys, skip the video conversion
+crikey.exe video.usm --aeskey HEX [--nonce HEX]
+                                newer AES-128-CTR files, see below
 ```
 
 Run it with no `USM` folder and it prints its own manual instead.
@@ -52,12 +55,35 @@ Run it with no `USM` folder and it prints its own manual instead.
 `ffmpeg.exe` next to the exe is used if present, otherwise `PATH`. If the game's
 `Key.json` is sitting there too, keys it already knows are used directly and only the
 rest get cracked — field names in it are found by shape rather than by name, so the
-remangling that comes with game updates does not matter.
+remangling that comes with game updates does not matter. Legacy keys may be written
+in decimal or as `0x` hex; a value of exactly 32 hex digits is taken as the file's AES
+key. AES files (header has a nonce) use that AES key, everything else the legacy key.
 
-Results land in `output/`: the video, plus `Key.json` with plain `{ "file", "key" }`
+Results land in `output/`: the video, the audio as raw `.hca`/`.adx`, plus `Key.json` with plain `{ "file", "key" }`
 pairs. Clips it could not settle are listed in `output/failed.json` and **nothing is
 written for them**. A wrong key still "decrypts" — it produces a video that plays and
 looks like static — so a visible gap beats a file you would have to notice was broken.
+
+### AES-128-CTR files
+
+Some builds can add an AES-128-CTR layer on top of the video chunks. Those
+files carry a `nonce` column in the video header's `@UTF` table, and the 16-byte key
+is handed to the player by the game at runtime, so **there is nothing can crack**:
+crikey only decrypts them with a key you supply.
+
+```
+crikey.exe video.usm --aeskey <32 hex digits> --nonce <16 hex digits>
+```
+
+The nonce is read from the file unless `--nonce` overrides it. Each chunk's counter
+starts at `nonce (u64 BE) ‖ frame_time (u32 BE) ‖ 00 ‖ 00 00 00` and counts up as a
+big-endian 128-bit integer; the first 0x40 payload bytes are plain, as in the old
+scheme. If the legacy cipher is on as well, add `--key` and it is removed after the
+AES layer. The result goes through the same VP9 check, reported as `AES, parses` or
+`AES, BAD`. Without `--aeskey`, the AES key listed in `Key.json` is used if there is
+one; otherwise such files are reported and skipped, never cracked. They are kept out
+of `output/Key.json`. Tables that list a legacy key next to the AES key for such a file
+were checked: on that corpus the legacy key decrypts nothing there, so it is ignored.
 
 ---
 
@@ -151,3 +177,9 @@ It got here first and covers more ground.
 ```
 cargo build --release
 ```
+
+The release profile is already tuned for size without giving up speed (fat LTO, one
+codegen unit, `panic = "abort"`, stripped). Most of what remains is the standard
+library itself; `opt-level = "z"` would save about 17% more, at roughly 60% more run
+time, so it is not the default. The `-msvc` target tends to come out smaller than
+`-gnu`, whose std carries its own DWARF backtrace symbolizer.

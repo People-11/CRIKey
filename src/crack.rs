@@ -29,7 +29,7 @@ const DEPS: [u8; NCOL] = [
 const ORDER: [usize; 7] = [1, 2, 3, 0, 4, 5, 6]; // 1 and 2 are swept jointly first
 const BEAM: usize = 1024;
 
-pub fn key_of(ck: &[u8; 7]) -> u64 {
+fn key_of(ck: &[u8; 7]) -> u64 {
     u64::from_le_bytes([ck[0], ck[1], ck[2], ck[3], ck[4], ck[5], ck[6], 0])
 }
 
@@ -128,7 +128,7 @@ fn column_scores(pkts: &[&[u8]], tail_model: &[[f64; 256]]) -> Scores {
 /// Key-independent view of a packet's last 0x20 bytes. Flat arrays, not a Vec: `walk`
 /// reads these millions of times, and `mask` indexes a 33-entry table whose last slot
 /// is zero, making the key a lookup rather than a branch.
-pub struct Tail {
+struct Tail {
     frame_len: u64,
     x: [u8; NCOL],
     mask: [u8; NCOL],
@@ -136,7 +136,7 @@ pub struct Tail {
 
 const NO_MASK: u8 = NCOL as u8;
 
-pub fn tails(pkts: &[&[u8]]) -> Vec<Tail> {
+fn tails(pkts: &[&[u8]]) -> Vec<Tail> {
     pkts.iter()
         .map(|p| {
             let region = &p[0x140..];
@@ -171,15 +171,14 @@ pub fn tails(pkts: &[&[u8]]) -> Vec<Tail> {
 /// One pass over the frame ends, doing both jobs: histogram of the final bytes for the
 /// concentration score, and the superframe check. `lut` folds the histogram straight
 /// into log-likelihood.
-fn walk(tails: &[Tail], v2: &[u8; NCOL], lut: Option<&[Vec<f64>]>) -> (f64, u32, u32) {
+fn walk(tails: &[Tail], v2: &[u8; NCOL], lut: &[Vec<f64>]) -> (f64, u32, u32) {
     let mut vv = [0u8; NCOL + 1];
     vv[..NCOL].copy_from_slice(v2);
     let mut cnt = [0u32; 256];
     let (mut zeros, mut supers) = (0u32, 0u32);
     for t in tails {
-        let len = NCOL;
         let at = |from_end: usize| -> u8 {
-            let slot = len - from_end;
+            let slot = NCOL - from_end;
             t.x[slot] ^ vv[t.mask[slot] as usize]
         };
         let last = at(1);
@@ -194,7 +193,7 @@ fn walk(tails: &[Tail], v2: &[u8; NCOL], lut: Option<&[Vec<f64>]>) -> (f64, u32,
         let mag = (((last >> 3) & 3) + 1) as usize;
         let frames = ((last & 7) + 1) as usize;
         let sz = 2 + mag * frames;
-        if sz > len || at(sz) != last {
+        if sz > NCOL || at(sz) != last {
             continue;
         }
         let mut sum = 0u64;
@@ -209,7 +208,7 @@ fn walk(tails: &[Tail], v2: &[u8; NCOL], lut: Option<&[Vec<f64>]>) -> (f64, u32,
             supers += 1;
         }
     }
-    let ll = lut.map_or(0.0, |l| (0..256).map(|b| l[b][cnt[b] as usize]).sum());
+    let ll = (0..256).map(|b| lut[b][cnt[b] as usize]).sum();
     (ll, supers, zeros)
 }
 
@@ -385,24 +384,22 @@ const RESTARTS: usize = 8;
 const REFINE: usize = 160; // frames the refinement objective looks at
 const ALTS: usize = 24; // runners-up offered to the decoder
 
-
 pub struct Cracked {
     pub key: u64,
     /// Ranked runners-up, for the caller to verify if `key` turns out wrong.
     pub candidates: Vec<u64>,
 }
 
-fn search(
-    pkts: &[&[u8]],
-    tl: &[Tail],
-    tail_model: &[[f64; 256]],
-    thorough: bool,
-) -> ([u8; 7], (f64, u32, u32), f64, Vec<u64>) {
-    let (body, tail) = column_scores(pkts, tail_model);
-    let mut prior = [0.0f64; 256];
-    for b in 0..256 {
-        prior[b] = TAIL[0][b].exp();
+/// `thorough` turns on the expensive half -- an exhaustive 2-opt sweep and a ranked
+/// candidate list. Most clips are solved without it, so the caller only pays for it
+/// once the cheap answer has been rejected.
+pub fn crack(pkts: &[&[u8]], thorough: bool) -> Option<Cracked> {
+    if pkts.len() < 8 {
+        return None;
     }
+    let tl = tails(pkts);
+    let (body, tail) = column_scores(pkts, &TAIL);
+    let prior: [f64; 256] = std::array::from_fn(|b| TAIL[0][b].exp());
     // The refinement objective looks at a bounded slice: past a couple hundred frames
     // the extra evidence changes nothing, and the 2-opt sweep evaluates it 1.4M times.
     let refine = &tl[..tl.len().min(REFINE)];
@@ -415,7 +412,7 @@ fn search(
             v2[j] = k[j] ^ 0xFF;
             ll += body[j][k[j] as usize];
         }
-        let (profile, supers, zeros) = walk(refine, &v2, Some(&lut));
+        let (profile, supers, zeros) = walk(refine, &v2, &lut);
         (ll + profile + SUPERFRAME_BONUS * supers as f64 + ZERO_BONUS * zeros as f64,
          supers, zeros)
     };
@@ -454,10 +451,10 @@ fn search(
         })
         .collect::<Vec<_>>();
 
-    let (mut best, mut ck) = climbed.iter().copied().max_by(|a, b| worse(&a.0, &b.0)).unwrap();
+    let (mut best, mut ck) = climbed.into_iter().max_by(|a, b| worse(&a.0, &b.0)).unwrap();
 
     if !thorough {
-        return (ck, best, 0.0, Vec::new());
+        return Some(Cracked { key: key_of(&ck), candidates: Vec::new() });
     }
 
     // Single-byte moves stall whenever two key bytes are wrong together (they share
@@ -494,8 +491,7 @@ fn search(
     alts.dedup_by_key(|(_, c)| *c);
     alts.truncate(ALTS);
     let candidates = alts.iter().map(|(_, c)| key_of(c)).collect();
-    let runner_up = alts.iter().find(|(_, c)| c[..] != ck[..]).map_or(f64::NEG_INFINITY, |x| x.0);
-    (ck, best, best.0 - runner_up, candidates)
+    Some(Cracked { key: key_of(&ck), candidates })
 }
 
 fn keep_best(mut acc: Vec<(f64, [u8; 7])>, item: (f64, [u8; 7])) -> Vec<(f64, [u8; 7])> {
@@ -505,21 +501,6 @@ fn keep_best(mut acc: Vec<(f64, [u8; 7])>, item: (f64, [u8; 7])) -> Vec<(f64, [u
         acc.truncate(ALTS);
     }
     acc
-}
-
-/// `thorough` turns on the expensive half -- an exhaustive 2-opt sweep and a ranked
-/// candidate list. Most clips are solved without it, so the caller only pays for it
-/// once the cheap answer has been rejected.
-pub fn crack(pkts: &[&[u8]], thorough: bool) -> Option<Cracked> {
-    if pkts.len() < 8 {
-        return None;
-    }
-    let tl = tails(pkts);
-    let (ck, _hard, _margin, candidates) = search(pkts, &tl, &TAIL, thorough);
-    Some(Cracked {
-        key: key_of(&ck),
-        candidates,
-    })
 }
 
 #[cfg(test)]
@@ -547,6 +528,7 @@ mod tests {
             }
         }
     }
+
     use crate::usm::{decrypt_video, video_key};
 
     /// Round-trip the cipher: encrypting is the same walk with the feedback taken
@@ -595,7 +577,7 @@ mod bench {
     #[ignore]
     fn where_the_time_goes() {
         for name in ["RAB_CharacterLevel_Training.usm", "GachaPopup_Remielle_Start.usm"] {
-            let Ok(data) = std::fs::read(format!("../USM/{name}")) else { continue };
+            let Ok(data) = std::fs::read(format!("USM/{name}")) else { continue };
             let video = stream(&data, b"@SFV");
             let pkts = encrypted_packets(&video);
             let bytes: usize = pkts.iter().map(|p| p.len()).sum();
@@ -606,7 +588,7 @@ mod bench {
             timed("beam_search", 20, || beam_search(&body, &tail));
             timed("crack (fast)", 10, || crack(&pkts, false));
             timed("crack (deep)", 3, || crack(&pkts, true));
-            timed("fs::read", 20, || std::fs::read(format!("../USM/{name}")).unwrap());
+            timed("fs::read", 20, || std::fs::read(format!("USM/{name}")).unwrap());
         }
     }
 }
